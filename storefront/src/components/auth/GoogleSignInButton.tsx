@@ -26,6 +26,27 @@ declare global {
 }
 
 let gisScriptPromise: Promise<boolean> | null = null;
+let googleClientIdPromise: Promise<string | null> | null = null;
+
+function resolveGoogleClientId(): Promise<string | null> {
+  if (GOOGLE_OAUTH_CLIENT_ID) {
+    return Promise.resolve(GOOGLE_OAUTH_CLIENT_ID);
+  }
+  if (typeof window === "undefined") {
+    return Promise.resolve(null);
+  }
+  if (!googleClientIdPromise) {
+    googleClientIdPromise = fetch("/api/auth/google-config", { cache: "no-store" })
+      .then(async (res) => {
+        if (!res.ok) return null;
+        const data = await res.json().catch(() => null);
+        const cid = typeof data?.clientId === "string" ? data.clientId.trim() : "";
+        return cid || null;
+      })
+      .catch(() => null);
+  }
+  return googleClientIdPromise;
+}
 
 function loadGoogleIdentityScript(): Promise<boolean> {
   if (typeof window === "undefined") return Promise.resolve(false);
@@ -105,7 +126,7 @@ export default function GoogleSignInButton({
 }: GoogleSignInButtonProps) {
   const gisContainerRef = useRef<HTMLDivElement | null>(null);
   const [gisReady, setGisReady] = useState(false);
-  const [gisUnavailable, setGisUnavailable] = useState(!GOOGLE_OAUTH_CLIENT_ID);
+  const [gisUnavailable, setGisUnavailable] = useState(false);
   const [pending, setPending] = useState(false);
   const [inWebView, setInWebView] = useState(false);
   const [copiedUrl, setCopiedUrl] = useState(false);
@@ -120,26 +141,24 @@ export default function GoogleSignInButton({
   }, []);
 
   useEffect(() => {
-    if (!GOOGLE_OAUTH_CLIENT_ID) {
-      setGisUnavailable(true);
-      return;
-    }
-
     let cancelled = false;
 
     (async () => {
-      const loaded = await loadGoogleIdentityScript();
+      const [clientId, loaded] = await Promise.all([
+        resolveGoogleClientId(),
+        loadGoogleIdentityScript(),
+      ]);
       if (cancelled) return;
 
       const googleId = window.google?.accounts?.id;
-      if (!loaded || !googleId || !gisContainerRef.current) {
+      if (!clientId || !loaded || !googleId || !gisContainerRef.current) {
         setGisUnavailable(true);
         return;
       }
 
       try {
         googleId.initialize({
-          client_id: GOOGLE_OAUTH_CLIENT_ID,
+          client_id: clientId,
           use_fedcm_for_prompt: true,
           auto_select: false,
           ux_mode: "popup",

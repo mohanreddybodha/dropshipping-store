@@ -7,9 +7,8 @@ export const FIREBASE_WEB_API_KEY = "AIzaSyAIqT64qFQ9rKSsEb0_oRO0jYWKspmS8Qo";
 export const FIREBASE_DEFAULT_AUTH_DOMAIN = "domesticlab-us-store.firebaseapp.com";
 
 /**
- * Public Google OAuth 2.0 Web Client ID for Google Identity Services (FedCM / One Tap).
- * Configure `NEXT_PUBLIC_GOOGLE_CLIENT_ID` in Vercel / .env.local so mobile and desktop
- * sign-in uses direct ID token credential exchange instead of popup sessionStorage redirects.
+ * Optional build-time Google OAuth 2.0 Web Client ID for Google Identity Services (FedCM / One Tap).
+ * At runtime, `GoogleSignInButton` also dynamically loads `GOOGLE_CLIENT_ID` from `/api/auth/google-config`.
  */
 export const GOOGLE_OAUTH_CLIENT_ID = (
   process.env.NEXT_PUBLIC_GOOGLE_CLIENT_ID || ""
