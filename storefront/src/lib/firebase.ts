@@ -2,6 +2,7 @@ import { initializeApp, getApps, getApp } from "firebase/app";
 import {
   getAuth,
   GoogleAuthProvider,
+  signInWithCredential,
   signInWithPopup,
   signOut,
   onAuthStateChanged,
@@ -68,7 +69,33 @@ export async function loginWithGoogle(): Promise<FirebaseUser | null> {
   }
 }
 
+/**
+ * Exchanges a Google Identity Services (GIS) ID token directly for a Firebase Auth session.
+ * Avoids `/__/auth/handler` redirects and mobile `sessionStorage` partitioning issues.
+ */
+export async function signInWithGoogleIdToken(idToken: string): Promise<FirebaseUser> {
+  const credential = GoogleAuthProvider.credential(idToken);
+  const res = await signInWithCredential(auth, credential);
+  return res.user;
+}
+
+/**
+ * Detects restricted mobile in-app WebViews (Gmail, WhatsApp, Instagram, Facebook, etc.)
+ * where Google OAuth is blocked by user-agent policy or loses sessionStorage across handoffs.
+ */
+export function isEmbeddedWebView(): boolean {
+  if (typeof navigator === "undefined") return false;
+  const ua = navigator.userAgent || "";
+  return /; wv\)|FBAN|FBAV|Instagram|Line\/|MicroMessenger|Snapchat|Pinterest|BytedanceWebview/i.test(ua);
+}
+
 export async function logoutUser(): Promise<void> {
+  try {
+    const g = (window as any)?.google?.accounts?.id;
+    g?.disableAutoSelect?.();
+  } catch {
+    // ignore if GIS not loaded
+  }
   await signOut(auth);
 }
 

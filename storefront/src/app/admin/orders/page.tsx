@@ -26,7 +26,8 @@ import {
   SlidersHorizontal,
   Zap,
 } from "lucide-react";
-import { auth, loginWithGoogle, logoutUser, FirebaseUser } from "@/lib/firebase";
+import { auth, logoutUser, FirebaseUser } from "@/lib/firebase";
+import GoogleSignInButton from "@/components/auth/GoogleSignInButton";
 
 interface AdminOrderItem {
   product_title?: string;
@@ -75,6 +76,7 @@ interface AdminOrder {
 export default function AdminOrdersPage() {
   const [currentUser, setCurrentUser] = useState<FirebaseUser | null>(null);
   const [authLoading, setAuthLoading] = useState(true);
+  const [authError, setAuthError] = useState<string | null>(null);
   const [isAuthorized, setIsAuthorized] = useState<boolean | null>(null);
   const [denyReason, setDenyReason] = useState<string | null>(null);
 
@@ -456,12 +458,17 @@ export default function AdminOrdersPage() {
               Sign in with your authorized store administrator account to manage customer orders and supplier fulfillment.
             </p>
           </div>
-          <button
-            onClick={() => loginWithGoogle()}
-            className="w-full py-3 px-4 bg-emerald-600 hover:bg-emerald-700 active:scale-98 text-white font-bold text-xs sm:text-sm rounded-xl transition shadow-md flex items-center justify-center gap-2 cursor-pointer"
-          >
-            <span>Sign in with Google</span>
-          </button>
+          {authError && (
+            <div className="p-3 bg-rose-50 border border-rose-200 rounded-xl text-xs text-rose-800 font-medium text-left">
+              {authError}
+            </div>
+          )}
+          <GoogleSignInButton
+            variant="emerald"
+            label="Sign in with Google"
+            onSuccess={() => setAuthError(null)}
+            onError={(msg) => setAuthError(msg)}
+          />
           <Link
             href="/"
             className="inline-block text-xs font-semibold text-slate-400 hover:text-slate-600 transition"
