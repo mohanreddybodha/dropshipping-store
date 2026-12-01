@@ -119,8 +119,8 @@ export default function AdminOrdersPage() {
     setSyncResult(null);
 
     try {
-      const token = await currentUser.getIdToken();
-      const res = await fetch("/api/admin/orders", {
+      let token = await currentUser.getIdToken();
+      let res = await fetch("/api/admin/orders", {
         headers: {
           Authorization: `Bearer ${token}`,
         },
@@ -128,10 +128,27 @@ export default function AdminOrdersPage() {
 
       if (res.status === 403) {
         const errData = await res.json().catch(() => ({}));
-        setDenyReason(errData?.reason || null);
-        setIsAuthorized(false);
-        setOrders([]);
-        return;
+        if (errData?.reason === "FIREBASE_AUTH_FAILED") {
+          // Retry once with a force-refreshed Firebase ID token in case the cached token was stale
+          token = await currentUser.getIdToken(true);
+          res = await fetch("/api/admin/orders", {
+            headers: {
+              Authorization: `Bearer ${token}`,
+            },
+          });
+          if (res.status === 403) {
+            const retryErrData = await res.json().catch(() => ({}));
+            setDenyReason(retryErrData?.reason || null);
+            setIsAuthorized(false);
+            setOrders([]);
+            return;
+          }
+        } else {
+          setDenyReason(errData?.reason || null);
+          setIsAuthorized(false);
+          setOrders([]);
+          return;
+        }
       }
 
       if (!res.ok) {
@@ -470,6 +487,10 @@ export default function AdminOrdersPage() {
               {denyReason === "ADMIN_EMAILS_NOT_CONFIGURED" ? (
                 <>
                   No <span className="text-slate-800 font-mono font-semibold">ADMIN_EMAILS</span> whitelist is active in Vercel Production environment variables. Add your email and redeploy.
+                </>
+              ) : denyReason === "EMAIL_NOT_VERIFIED" ? (
+                <>
+                  Email address for <span className="text-slate-800 font-mono font-semibold">{currentUser.email}</span> is not verified. Verify your Google account before accessing admin tools.
                 </>
               ) : denyReason === "FIREBASE_AUTH_FAILED" ? (
                 <>
