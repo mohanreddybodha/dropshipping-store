@@ -25,41 +25,45 @@ class TestPricingAndUnitEconomics:
     """Validate mathematical correctness of pricing formulas and margin gates."""
 
     def test_tiered_pricing_formulas(self):
-        """Verify Tier 1, Tier 2, and Tier 3 (market cap) retail pricing formulas."""
-        # Tier 1 (<= $8.00): 3.5x multiplier - 0.01
-        calc_tier1 = calculate_pricing(5.00, 0.00)
-        assert calc_tier1["retail_price_1x"] == 17.49
-        assert calc_tier1["bundle_2_price"] == round(17.49 * 2.0 * 0.88, 2) - 0.01
-        assert calc_tier1["bundle_3_price"] == round(17.49 * 3.0 * 0.82, 2) - 0.01
-        assert calc_tier1["is_viable"] is True
-        assert calc_tier1["net_margin_pct"] >= 50.0
+        """Verify Two-Tier Net Margin Policy: standard essentials (25-35% net + $5 floor) and hero (40-48% net)."""
+        # Low COGS ($5.00): protected by $5.00 minimum net profit floor instead of razor-thin % margin
+        calc_low = calculate_pricing(5.00, 0.00)
+        assert calc_low["retail_price_1x"] == 11.99
+        assert calc_low["bundle_2_price"] == round(11.99 * 2.0 * 0.88, 2) - 0.01
+        assert calc_low["bundle_3_price"] == round(11.99 * 3.0 * 0.82, 2) - 0.01
+        assert calc_low["is_viable"] is True
+        assert calc_low["net_profit"] >= 5.00
+        assert calc_low["net_margin_pct"] >= 25.0
 
-        # Tier 2 (8.00 < cost <= 18.00): 2.2x multiplier - 0.01
-        calc_tier2 = calculate_pricing(12.00, 0.00)
-        assert calc_tier2["retail_price_1x"] == 26.39
-        assert calc_tier2["is_viable"] is True
-        assert calc_tier2["net_margin_pct"] >= 40.0
+        # Mid COGS daily necessity ($12.00): priced cleanly in ~30% net margin band (competitive vs Amazon/Walmart)
+        calc_mid = calculate_pricing(12.00, 0.00)
+        assert 25.0 <= calc_mid["net_margin_pct"] <= 34.0
+        assert calc_mid["net_profit"] >= 5.00
+        assert calc_mid["is_viable"] is True
 
-        # Tier 3 (> 18.00): 1.6x multiplier - 0.01
-        calc_tier3 = calculate_pricing(20.00, 0.00)
-        assert calc_tier3["retail_price_1x"] == 31.99
-        assert calc_tier3["is_viable"] is True
+        # Elevated return/freight risk essentials ($12.00 + $6.00 shipping): ~35% net margin allowance
+        calc_elev = calculate_pricing(12.00, 6.00)
+        assert calc_elev["net_margin_pct"] >= 33.0
+        assert calc_elev["is_viable"] is True
 
-        # Heavy / high cost ceiling: never exceeds $49.99
-        calc_capped = calculate_pricing(35.00, 0.00)
-        assert calc_capped["retail_price_1x"] <= 49.99
+        # High-demand Hero tier ($12.00 COGS): 40%-48% net margin band
+        calc_hero = calculate_pricing(12.00, 0.00, pricing_tier="hero")
+        assert 40.0 <= calc_hero["net_margin_pct"] <= 48.0
+        assert calc_hero["is_viable"] is True
+
+        # High COGS ceiling: never exceeds $54.99 on standard essentials (and $59.99 on hero)
+        calc_capped = calculate_pricing(28.00, 0.00)
+        assert calc_capped["retail_price_1x"] <= 54.99
 
     def test_freight_addition_in_pricing(self):
-        """Verify retail price properly incorporates non-zero freight cost into tiered multiplier."""
-        # wholesale 5.00 + shipping 2.00 = 7.00 total cost (Tier 1 <= 8.00)
+        """Verify retail price incorporates non-zero freight cost and enforces $5.00 floor + 25% net margin."""
         wholesale = 5.00
         shipping = 2.00
         calc = calculate_pricing(wholesale, shipping)
 
-        total_cost = 7.00
-        expected_retail = round(7.00 * 3.5, 2) - 0.01
-        assert calc["retail_price_1x"] == expected_retail
-        assert calc["net_margin_pct"] >= 20.0
+        assert calc["total_cost"] == 7.00
+        assert calc["net_profit"] >= 5.00
+        assert calc["net_margin_pct"] >= 25.0
         assert calc["is_viable"] is True
 
     def test_slugify_helper(self):
@@ -125,9 +129,15 @@ class TestLiabilityWhitelist:
         assert client.is_prohibited_product("OUHOE Automotive Rust Remover Spray") is True
 
     def test_amazon_option3_pricing_gate(self):
-        """Verify Amazon Option 3 adaptive match, +$5 cap, and commodity trap rejection."""
-        # Adaptive match down to Amazon price ($19.99) when profitable
-        matched = calculate_pricing(8.00, 0.00, amazon_price=19.99)
+        """Verify Amazon Option 3 verified winner, adaptive match, and commodity trap rejection."""
+        # Standard target already beats Amazon price ($15.99 <= $19.99)
+        winner = calculate_pricing(8.00, 0.00, amazon_price=19.99)
+        assert winner["retail_price_1x"] == 15.99
+        assert winner["pricing_decision"] == "VERIFIED_WINNER"
+        assert winner["is_viable"] is True
+
+        # Adaptive match down to Amazon price ($19.99) when standard target ($21.99) is higher
+        matched = calculate_pricing(12.00, 0.00, amazon_price=19.99)
         assert matched["retail_price_1x"] == 19.95
         assert matched["pricing_decision"] == "ADAPTIVE_MATCH"
         assert matched["is_viable"] is True

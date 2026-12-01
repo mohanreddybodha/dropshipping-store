@@ -1,6 +1,5 @@
 import { NextRequest, NextResponse } from "next/server";
-import { getAuthoritativeCatalog } from "@/lib/catalogServer";
-import { matchesProductIdentifier } from "@/lib/api";
+import { getAuthoritativeProductBySlug } from "@/lib/catalogServer";
 
 export const dynamic = "force-dynamic";
 
@@ -10,8 +9,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await params;
-    const catalog = await getAuthoritativeCatalog(1200);
-    const product = catalog.find((p) => matchesProductIdentifier(p, slug)) || null;
+    const product = await getAuthoritativeProductBySlug(slug, 1500);
 
     if (!product) {
       return NextResponse.json({ error: "Product not found" }, { status: 404 });
@@ -20,7 +18,7 @@ export async function GET(
     return NextResponse.json(product, {
       status: 200,
       headers: {
-        "Cache-Control": "public, s-maxage=300, stale-while-revalidate=600",
+        "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=21600",
       },
     });
   } catch (err: any) {

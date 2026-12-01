@@ -91,14 +91,15 @@ $$\text{Net\_Profit} = \operatorname{ROUND}\big(P_{\text{retail}} - (\text{COGS}
 $$\text{Net\_Margin\_\%} = \operatorname{ROUND}\left(\frac{\text{Net\_Profit}}{P_{\text{retail}}} \times 100,\ 2\right)$$
 $$\text{Gross\_Margin\_\%} = \operatorname{ROUND}\left(\frac{P_{\text{retail}} - \text{COGS}}{P_{\text{retail}}} \times 100,\ 2\right)$$
 
-### 5.2 Wholesale Bounds & Baseline Markup Engine
+### 5.2 Wholesale Bounds & Two-Tier Net Margin Engine
 
 1. **Candidate Wholesale Bounds (Single-Unit Discovery):**
    - Core automated discovery target: `$3.00 <= C_wholesale <= $22.00` (with `$25.00` typical soft ceiling; higher-priced multi-piece sets allowed only if proportional Amazon comparison and strict net margin pass).
-2. **Dynamic Tiered Markup Formula (`calculate_pricing` in [`src/models/database.py`](file:///c:/Users/bodha/OneDrive/Desktop/DropShipping/src/models/database.py)):**
-   - If $\text{COGS} \le \$8.00$: $P_{\text{raw}} = \operatorname{ROUND}(\text{COGS} \times 3.5,\ 2) - 0.01$
-   - If $\$8.00 < \text{COGS} \le \$18.00$: $P_{\text{raw}} = \operatorname{ROUND}(\text{COGS} \times 2.2,\ 2) - 0.01$
-   - If $\text{COGS} > \$18.00$: $P_{\text{raw}} = \operatorname{ROUND}(\min(\text{COGS} \times 1.6,\ 49.99),\ 2) - 0.01$
+2. **Two-Tier Net Margin Formula (`calculate_pricing` in [`src/models/database.py`](file:///c:/Users/bodha/OneDrive/Desktop/DropShipping/src/models/database.py)):**
+   - Solves $R = \frac{\text{COGS} + 0.49}{1 - 0.1149 - M_{\text{target}}}$ snapped cleanly to `.99` psychological endings, subject to the hard `$5.00` net profit floor:
+   - **Standard Daily Essentials (`pricing_tier = "standard"`):** Target **$M_{\text{target}} = 30.5\%$ Net Margin** (keeps 1x in `25%–32%` net band while guaranteeing `-18%` 3x bundles stay `>= 18%` net). If shipping/return risk is elevated (`shipping_cost / COGS >= 30%` or `return_risk_high=True`), target **$M_{\text{target}} = 35.0\%$ Net Margin**.
+   - **High-Demand Hero Items (`pricing_tier = "hero"`):** Target **$M_{\text{target}} = 44.0\%$ Net Margin** (`40%–48%` net band).
+   - **Hard Dollar Profit Floor:** Minimum **`$5.00` Net Profit** per unit (`floor_for_profit = (COGS + 0.49 + 5.00) / 0.8851`) so low-COGS (`$3–$7`) items cannot lose money on returns or PayPal disputes.
 
 ### 5.3 Amazon US Price Comparison Engine (Option 3 Adaptive Match + `+$5` Hard Ceiling)
 
@@ -117,10 +118,10 @@ Every single-unit SKU is evaluated against a verified US Amazon benchmark ($P_{\
 ### 5.4 Hard Minimum Profit & Price Floor Gates
 
 Every active variant must satisfy **all** of the following:
-- **Minimum Net Profit Dollar Floor:** `Net_Profit >= $4.00` per unit (`>= $5.00` required for new `$14.99+` single-unit additions so checkout fees + domestic postage risk cannot erase profit).
-- **Minimum Strict Net Margin:** **`Net_Margin_% >= 20.0%`** (after PayPal `3.49% + $0.49` and `8.0%` RTO buffer). Target catalog blended average: `>= 35%–48%` net.
-- **Minimum Gross Margin vs Amazon Match:** **`Gross_Margin_% >= 35.0%`** when matching or capping near Amazon pricing.
-- **Multi-Variant Parity Rule:** Multi-piece / multi-pack variants on a product must also pass `Net_Margin_% >= 20.0%` (`is_available = FALSE` for any bloated block/set variant falling under 20% net margin, such as high-ticket knife sets where wholesale absorbs > 70% of price) and **never** have mismatched supplier 10-pack wholesale priced as a single-unit variant.
+- **Minimum Net Profit Dollar Floor:** `Net_Profit >= $5.00` per unit (`$4.00` legacy compatibility floor in runtime edge checks).
+- **Minimum Strict Net Margin:** **`Net_Margin_% >= 25.0%`** for standard daily essentials (`35.0%` target when elevated return/freight applies) and **`40.0%–48.0%`** for hero items (after PayPal `3.49% + $0.49` and `8.0%` RTO buffer).
+- **Minimum Gross Margin:** **`Gross_Margin_% >= 35.0%`** (typically `~40%–45%` gross for `25%–32%` net).
+- **Multi-Variant Parity Rule:** Multi-piece / multi-pack variants on a product must also pass `Net_Margin_% >= 25.0%` & `Net_Profit >= $5.00` and **never** have mismatched supplier 10-pack wholesale priced as a single-unit variant.
 
 ### 5.5 Volume Bundle Tier Equations
 

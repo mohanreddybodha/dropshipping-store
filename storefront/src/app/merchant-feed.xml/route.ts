@@ -11,7 +11,7 @@ import {
   toAbsoluteUrl,
 } from "@/lib/seo";
 
-export const revalidate = 3600;
+export const revalidate = 21600;
 
 const GOOGLE_CATEGORY_MAP: Record<string, string> = {
   "home & kitchen": "Home & Garden",
@@ -189,7 +189,7 @@ export async function GET() {
     status: 200,
     headers: {
       "Content-Type": "application/xml; charset=utf-8",
-      "Cache-Control": "public, s-maxage=1800, stale-while-revalidate=3600",
+      "Cache-Control": "public, s-maxage=21600, stale-while-revalidate=86400",
     },
   });
 }

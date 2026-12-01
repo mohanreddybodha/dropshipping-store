@@ -79,94 +79,149 @@ interface IndexedVariant {
   };
 }
 
-let dbIndexCache: {
-  byVid: Map<string, IndexedVariant>;
-  byPid: Map<string, IndexedVariant>;
+interface CachedIndexEntry {
+  entry: IndexedVariant;
   ts: number;
-} | null = null;
+}
+
+const dbVidCache = new Map<string, CachedIndexEntry>();
+const dbPidCache = new Map<string, CachedIndexEntry>();
 const DB_INDEX_TTL_MS = 60_000;
 
 export function clearPricingCache(): void {
-  dbIndexCache = null;
+  dbVidCache.clear();
+  dbPidCache.clear();
 }
 
-async function getDbVariantIndex(): Promise<{
+function mapDbPricingRow(r: any): IndexedVariant {
+  return {
+    product: {
+      pid: String(r.pid || ""),
+      title: String(r.title || "Vastire Item"),
+      slug: String(r.slug || ""),
+      hero_image_url: String(r.hero_image_url || ""),
+      is_active: r.is_active !== false,
+    },
+    variant: {
+      vid: String(r.vid || ""),
+      sku: String(r.sku || ""),
+      variant_name: String(r.display_name || r.variant_name || "Standard"),
+      image_url: String(r.image_url || r.hero_image_url || ""),
+      retail_price_1x: Number(r.retail_price_1x || 0),
+      bundle_2_price: Number(r.bundle_2_price || 0),
+      bundle_3_price: Number(r.bundle_3_price || 0),
+      wholesale_cost: Number(r.wholesale_cost || 0),
+      us_warehouse_stock: Number(r.us_warehouse_stock ?? 100),
+      is_available: r.is_available !== false,
+    },
+  };
+}
+
+/**
+ * Fetches pricing & stock ONLY for the requested cart VIDs/PIDs (1-25 rows, ~1 KB)
+ * instead of scanning the entire product_variants table.
+ */
+async function getDbVariantIndexForItems(
+  requestedVids: string[],
+  requestedPids: string[]
+): Promise<{
   byVid: Map<string, IndexedVariant>;
   byPid: Map<string, IndexedVariant>;
 }> {
-  const url = process.env.DATABASE_URL || "";
-  if (!url || url.includes("mock") || url.includes("localhost")) {
-    return { byVid: new Map(), byPid: new Map() };
-  }
-
-  const now = Date.now();
-  if (dbIndexCache && now - dbIndexCache.ts < DB_INDEX_TTL_MS) {
-    return { byVid: dbIndexCache.byVid, byPid: dbIndexCache.byPid };
-  }
-
   const byVid = new Map<string, IndexedVariant>();
   const byPid = new Map<string, IndexedVariant>();
 
+  const url = process.env.DATABASE_URL || "";
+  if (!url || url.includes("mock") || url.includes("localhost")) {
+    return { byVid, byPid };
+  }
+
+  const now = Date.now();
+  const missingVids: string[] = [];
+  const missingPids: string[] = [];
+
+  for (const vid of new Set(requestedVids.filter(Boolean))) {
+    const hit = dbVidCache.get(vid);
+    if (hit && now - hit.ts < DB_INDEX_TTL_MS) {
+      byVid.set(vid, hit.entry);
+    } else {
+      missingVids.push(vid);
+    }
+  }
+
+  for (const pid of new Set(requestedPids.filter(Boolean))) {
+    const hit = dbPidCache.get(pid);
+    if (hit && now - hit.ts < DB_INDEX_TTL_MS) {
+      byPid.set(pid, hit.entry);
+    } else {
+      missingPids.push(pid);
+    }
+  }
+
+  if (missingVids.length === 0 && missingPids.length === 0) {
+    return { byVid, byPid };
+  }
+
   try {
     const sql = getDb();
-    const queryPromise = sql`
-      SELECT
-        p.pid,
-        p.title,
-        p.slug,
-        p.hero_image_url,
-        p.is_active,
-        v.vid,
-        v.sku,
-        v.variant_name,
-        v.display_name,
-        v.image_url,
-        v.retail_price AS retail_price_1x,
-        v.bundle_2_price,
-        v.bundle_3_price,
-        v.wholesale_cost,
-        v.us_warehouse_stock,
-        v.is_available
-      FROM product_variants v
-      INNER JOIN products p ON v.product_id = p.id
-      ORDER BY v.id ASC
-    `;
+    let queryPromise: Promise<any>;
+
+    if (missingVids.length > 0 && missingPids.length > 0) {
+      queryPromise = sql`
+        SELECT
+          p.pid, p.title, p.slug, p.hero_image_url, p.is_active,
+          v.vid, v.sku, v.variant_name, v.display_name, v.image_url,
+          v.retail_price AS retail_price_1x, v.bundle_2_price, v.bundle_3_price,
+          v.wholesale_cost, v.us_warehouse_stock, v.is_available
+        FROM product_variants v
+        INNER JOIN products p ON v.product_id = p.id
+        WHERE v.vid = ANY(${missingVids}) OR p.pid = ANY(${missingPids})
+        ORDER BY v.id ASC
+      `;
+    } else if (missingVids.length > 0) {
+      queryPromise = sql`
+        SELECT
+          p.pid, p.title, p.slug, p.hero_image_url, p.is_active,
+          v.vid, v.sku, v.variant_name, v.display_name, v.image_url,
+          v.retail_price AS retail_price_1x, v.bundle_2_price, v.bundle_3_price,
+          v.wholesale_cost, v.us_warehouse_stock, v.is_available
+        FROM product_variants v
+        INNER JOIN products p ON v.product_id = p.id
+        WHERE v.vid = ANY(${missingVids})
+        ORDER BY v.id ASC
+      `;
+    } else {
+      queryPromise = sql`
+        SELECT
+          p.pid, p.title, p.slug, p.hero_image_url, p.is_active,
+          v.vid, v.sku, v.variant_name, v.display_name, v.image_url,
+          v.retail_price AS retail_price_1x, v.bundle_2_price, v.bundle_3_price,
+          v.wholesale_cost, v.us_warehouse_stock, v.is_available
+        FROM product_variants v
+        INNER JOIN products p ON v.product_id = p.id
+        WHERE p.pid = ANY(${missingPids})
+        ORDER BY v.id ASC
+      `;
+    }
+
     const timeout = new Promise<never>((_, reject) =>
-      setTimeout(() => reject(new Error("DB pricing lookup timeout")), 1500)
+      setTimeout(() => reject(new Error("DB pricing lookup timeout")), 2000)
     );
     const rows = (await Promise.race([queryPromise, timeout])) as any[];
 
     if (Array.isArray(rows) && rows.length > 0) {
+      const cacheTs = Date.now();
       for (const r of rows) {
-        const entry: IndexedVariant = {
-          product: {
-            pid: String(r.pid || ""),
-            title: String(r.title || "Vastire Item"),
-            slug: String(r.slug || ""),
-            hero_image_url: String(r.hero_image_url || ""),
-            is_active: r.is_active !== false,
-          },
-          variant: {
-            vid: String(r.vid || ""),
-            sku: String(r.sku || ""),
-            variant_name: String(r.display_name || r.variant_name || "Standard"),
-            image_url: String(r.image_url || r.hero_image_url || ""),
-            retail_price_1x: Number(r.retail_price_1x || 0),
-            bundle_2_price: Number(r.bundle_2_price || 0),
-            bundle_3_price: Number(r.bundle_3_price || 0),
-            wholesale_cost: Number(r.wholesale_cost || 0),
-            us_warehouse_stock: Number(r.us_warehouse_stock ?? 100),
-            is_available: r.is_available !== false,
-          },
-        };
+        const entry = mapDbPricingRow(r);
         if (entry.variant.vid) {
           byVid.set(entry.variant.vid, entry);
+          dbVidCache.set(entry.variant.vid, { entry, ts: cacheTs });
         }
         if (entry.product.pid && !byPid.has(entry.product.pid)) {
           byPid.set(entry.product.pid, entry);
+          dbPidCache.set(entry.product.pid, { entry, ts: cacheTs });
         }
       }
-      dbIndexCache = { byVid, byPid, ts: now };
     }
   } catch (err: any) {
     console.warn("[Pricing] DB catalog lookup fallback to seedCatalog:", err?.message || err);
@@ -263,7 +318,17 @@ export async function resolveAuthoritativeCart(
   if (!seedIndexMemo) {
     seedIndexMemo = getSeedVariantIndex();
   }
-  const dbIndex = await getDbVariantIndex();
+  const requestedVids: string[] = [];
+  const requestedPids: string[] = [];
+  for (const rawItem of items) {
+    if (!rawItem || typeof rawItem !== "object") continue;
+    if (typeof rawItem.vid === "string" && rawItem.vid.trim()) {
+      requestedVids.push(rawItem.vid.trim());
+    } else if (typeof rawItem.pid === "string" && rawItem.pid.trim()) {
+      requestedPids.push(rawItem.pid.trim());
+    }
+  }
+  const dbIndex = await getDbVariantIndexForItems(requestedVids, requestedPids);
 
   let totalSum = 0;
   let totalWholesale = 0;

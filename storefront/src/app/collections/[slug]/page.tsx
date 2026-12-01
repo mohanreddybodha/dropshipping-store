@@ -3,7 +3,7 @@ import Link from "next/link";
 import { notFound } from "next/navigation";
 import type { Metadata } from "next";
 import { ChevronRight } from "lucide-react";
-import { getAuthoritativeCatalog } from "../../../lib/catalogServer";
+import { getAuthoritativeCatalogCards } from "../../../lib/catalogServer";
 import { CatalogExplorer } from "../../../components/catalog";
 import {
   COLLECTION_DEFINITIONS,
@@ -15,7 +15,7 @@ import {
   toAbsoluteUrl,
 } from "../../../lib/seo";
 
-export const revalidate = 3600;
+export const revalidate = 21600;
 
 interface CollectionPageProps {
   params: Promise<{ slug: string }>;
@@ -39,7 +39,7 @@ export async function generateMetadata({
 
   const profile = getCategorySeoProfile(collection.category);
   const canonicalUrl = `${SITE_URL}/collections/${collection.slug}`;
-  const catalog = await getAuthoritativeCatalog(1200);
+  const catalog = await getAuthoritativeCatalogCards(1500);
   const firstMatch = catalog.find((p) =>
     (p.category || "").toLowerCase().includes(collection.category.toLowerCase())
   );
@@ -89,7 +89,7 @@ export default async function CollectionPage({ params }: CollectionPageProps) {
     notFound();
   }
 
-  const allProducts = await getAuthoritativeCatalog(1200);
+  const allProducts = await getAuthoritativeCatalogCards(1500);
   const categoryProducts = allProducts.filter(
     (p) =>
       (p.category &&

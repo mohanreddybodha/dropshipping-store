@@ -2,7 +2,7 @@ import React from "react";
 import Link from "next/link";
 import { notFound, permanentRedirect } from "next/navigation";
 import {
-  getAuthoritativeCatalog,
+  getAuthoritativeCatalogCards,
   getAuthoritativeProductBySlug,
 } from "../../../lib/catalogServer";
 import { filterFallbackProducts } from "../../../lib/api";
@@ -28,7 +28,7 @@ import { Truck, ShieldCheck, ChevronRight } from "lucide-react";
 import type { Metadata } from "next";
 
 export const dynamicParams = true;
-export const revalidate = 60;
+export const revalidate = 21600;
 
 interface PageProps {
   params: Promise<{ slug: string }>;
@@ -36,7 +36,7 @@ interface PageProps {
 }
 
 export async function generateStaticParams() {
-  const catalog = await getAuthoritativeCatalog(2000).catch(() => filterFallbackProducts());
+  const catalog = await getAuthoritativeCatalogCards(2000).catch(() => filterFallbackProducts());
   return catalog.map((p) => ({
     slug: p.slug,
   }));
@@ -115,8 +115,8 @@ export default async function ProductDetailPage({ params, searchParams }: PagePr
     permanentRedirect(`/products/${product.slug}`);
   }
 
-  // Authoritative SSR catalog projection (zero 2s loopback fetch or OOS drift)
-  const allProducts = await getAuthoritativeCatalog(2000);
+  // Authoritative SSR catalog projection (cached card projection, zero full-catalog DB dump)
+  const allProducts = await getAuthoritativeCatalogCards(2000);
   const categoryName = product.category || "Featured";
 
   const toCardSummary = (p: typeof product) => ({

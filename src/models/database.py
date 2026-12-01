@@ -276,41 +276,57 @@ class SyncAuditLog(Base):
         )
 
 
+def _to_psychological_price(raw_price: float, min_price: float = 0.0, max_price: Optional[float] = None) -> float:
+    """Snap a computed price to clean .99 psychological ending at or above min_price (and <= max_price when floor allows)."""
+    import math
+    # Bump min_price slightly (+0.02) so unrounded SQL and rounded Python fee checks both stay strictly above floor
+    safe_min = min_price + 0.02 if min_price > 0 else 0.0
+    target = max(raw_price, safe_min)
+    dollars = math.floor(target)
+    candidate = round(dollars + 0.99, 2)
+    if candidate < safe_min:
+        candidate = round(dollars + 1.99, 2)
+    if max_price is not None and candidate > max_price:
+        if safe_min <= max_price:
+            capped_dollars = math.floor(max_price)
+            capped = round(capped_dollars + 0.99, 2)
+            if capped > max_price:
+                capped = round(capped_dollars - 0.01, 2) if capped_dollars >= 1 else round(max_price, 2)
+            candidate = capped if capped >= safe_min else candidate
+    return round(candidate, 2)
+
+
 def calculate_pricing(
     wholesale_cost: float,
     shipping_cost: float = 0.0,
     amazon_price: Optional[float] = None,
+    pricing_tier: str = "standard",
+    return_risk_high: bool = False,
 ) -> Dict[str, Any]:
-    """Calculate psychological retail price, Option 3 Amazon benchmark match, bundle tiers, and net margin.
+    """Calculate Two-Tier Net Margin retail price, Amazon benchmark cap, bundle tiers, and profit gates.
 
-    Rules & Gates (see PRODUCT_PIPELINE_RULES.md):
+    Two-Tier Net Margin Policy:
         - COGS = wholesale_cost + shipping_cost
-        - Tier 1 (COGS <= 8.00): ROUND(COGS * 3.5, 2) - 0.01
-        - Tier 2 (8.00 < COGS <= 18.00): ROUND(COGS * 2.2, 2) - 0.01
-        - Tier 3 (COGS > 18.00): ROUND(MIN(COGS * 1.6, 49.99), 2) - 0.01
+        - PayPal Gateway Fee = ROUND(0.0349 * Retail + 0.49, 2)
+        - RTO / Defect Buffer = ROUND(0.08 * Retail, 2)
+        - Net Profit = ROUND(Retail - (COGS + Gateway + RTO), 2)
+        - Standard Essentials (`pricing_tier="standard"`):
+            * Target Net Margin: 30.5% (keeps 1x in 25%-32% net sweet spot AND ensures 3x -18% bundle stays >= 18% net)
+            * Elevated return/freight allowance (`return_risk_high=True` or shipping >= 30% of COGS): 35.0% target net margin
+            * Hard Net Profit Floor: >= $5.00 per unit (auto-raises price on $3-$7 COGS items so fees/refunds cannot wipe profit)
+            * Hard Minimum Net Margin: >= 25.0%
+        - High-Demand Hero Items (`pricing_tier="hero"`):
+            * Target Net Margin: 44.0% (within 40%-48% target net margin band, capped at $59.99 or Amazon ceiling)
         - Amazon Option 3 Match (when amazon_price provided):
-            * Prefer Retail <= amazon_price (match at amazon_price - 0.04 when > $10)
+            * Prefer Retail <= amazon_price (match at amazon_price - 0.04 when > $10) while honoring floors
             * Hard ceiling: Retail <= amazon_price + 5.00
         - 2x Bundle: 12% off total (ROUND(Retail * 2.0 * 0.88, 2) - 0.01)
         - 3x Bundle: 18% off total (ROUND(Retail * 3.0 * 0.82, 2) - 0.01)
-        - PayPal Gateway Fee = ROUND(0.0349 * Retail + 0.49, 2)
-        - RTO Buffer = ROUND(0.08 * Retail, 2)
-        - Net Profit = ROUND(Retail - (COGS + Gateway + RTO), 2)
-        - Strict Minimum Gates: Net_Profit >= $4.00 AND Net_Margin >= 20.0% AND Gross_Margin >= 35.0%
     """
     total_cost = round(wholesale_cost + shipping_cost, 2)
-
-    # Dynamic Tiered Multiplier & Psychological Price Cap Engine
-    if total_cost <= 8.00:
-        raw_retail = round(total_cost * 3.5, 2) - 0.01
-    elif total_cost <= 18.00:
-        raw_retail = round(total_cost * 2.2, 2) - 0.01
-    else:
-        raw_retail = round(min(total_cost * 1.6, 49.99), 2) - 0.01
-
-    retail_1x = round(raw_retail, 2)
-    amazon_compliant = True
-    pricing_decision = "FORMULA_BASE"
+    tier = (pricing_tier or "standard").strip().lower()
+    if tier not in ("standard", "hero"):
+        tier = "standard"
 
     def _eval(price_val: float):
         pf = round(0.0349 * price_val + 0.49, 2)
@@ -320,20 +336,46 @@ def calculate_pricing(
         gm_val = round(((price_val - total_cost) / price_val) * 100, 2) if price_val > 0 else 0.0
         return pf, rto, np_val, nm_val, gm_val
 
+    # Variable fee + RTO ratio = 0.0349 + 0.08 = 0.1149
+    # Solve R = (COGS + 0.49) / (1 - 0.1149 - target_net_margin)
+    elevated_shipping = total_cost > 0 and (shipping_cost / total_cost) >= 0.30
+    if tier == "hero":
+        target_net_ratio = 0.44
+        min_net_margin_floor = 38.0
+    elif return_risk_high or elevated_shipping:
+        target_net_ratio = 0.35
+        min_net_margin_floor = 25.0
+    else:
+        target_net_ratio = 0.305
+        min_net_margin_floor = 25.0
+
+    min_net_profit_floor = 5.00
+    # Floor price required so Net_Profit >= $5.00 AND Net_Margin >= min_net_margin_floor
+    floor_for_profit = (total_cost + 0.49 + min_net_profit_floor) / (1.0 - 0.1149)
+    floor_for_margin = (total_cost + 0.49) / (1.0 - 0.1149 - (min_net_margin_floor / 100.0))
+    hard_floor_price = max(floor_for_profit, floor_for_margin)
+
+    target_raw_price = (total_cost + 0.49) / (1.0 - 0.1149 - target_net_ratio)
+    max_cap = 59.99 if tier == "hero" else 54.99
+    retail_1x = _to_psychological_price(target_raw_price, min_price=hard_floor_price, max_price=max_cap)
+
+    amazon_compliant = True
+    pricing_decision = "HERO_NET_40_48" if tier == "hero" else ("ESSENTIALS_NET_35" if target_net_ratio >= 0.35 else "ESSENTIALS_NET_30")
+
     if amazon_price is not None and amazon_price > 0:
         if retail_1x <= amazon_price:
             pricing_decision = "VERIFIED_WINNER"
         else:
             cand_match = round(amazon_price - 0.04, 2) if amazon_price > 10.0 else round(amazon_price, 2)
             _, _, m_net, m_nm, m_gm = _eval(cand_match)
-            if m_net >= 4.00 and m_nm >= 20.0 and m_gm >= 35.0:
+            if m_net >= min_net_profit_floor and m_nm >= min_net_margin_floor and m_gm >= 35.0:
                 retail_1x = cand_match
                 pricing_decision = "ADAPTIVE_MATCH"
             else:
                 # Tolerance window: <= Amazon + $5.00 max
                 cand_cap = min(retail_1x, round(amazon_price + 4.96, 2))
                 _, _, c_net, c_nm, c_gm = _eval(cand_cap)
-                if (cand_cap - amazon_price) <= 5.00 and c_net >= 4.00 and c_nm >= 20.0 and c_gm >= 35.0:
+                if (cand_cap - amazon_price) <= 5.00 and c_net >= min_net_profit_floor and c_nm >= min_net_margin_floor and c_gm >= 35.0:
                     retail_1x = cand_cap
                     pricing_decision = "TOLERANCE_WITHIN_5"
                 else:
@@ -347,8 +389,8 @@ def calculate_pricing(
     payment_fee, rto_buffer, net_profit, net_margin_pct, gross_margin_pct = _eval(retail_1x)
     is_viable = bool(
         amazon_compliant
-        and net_profit >= 4.00
-        and net_margin_pct >= 20.0
+        and net_profit >= min_net_profit_floor
+        and net_margin_pct >= min_net_margin_floor
         and gross_margin_pct >= 35.0
     )
 
@@ -365,6 +407,7 @@ def calculate_pricing(
         "net_margin_pct": net_margin_pct,
         "gross_margin_pct": gross_margin_pct,
         "amazon_price": amazon_price,
+        "pricing_tier": tier,
         "pricing_decision": pricing_decision,
         "is_viable": is_viable,
     }

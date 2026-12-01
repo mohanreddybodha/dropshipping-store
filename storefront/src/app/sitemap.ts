@@ -1,8 +1,8 @@
 import type { MetadataRoute } from "next";
-import { getAuthoritativeCatalog } from "@/lib/catalogServer";
+import { getAuthoritativeCatalogCards } from "@/lib/catalogServer";
 import { SITE_URL, COLLECTION_DEFINITIONS, toAbsoluteUrl } from "@/lib/seo";
 
-export const revalidate = 3600;
+export const revalidate = 21600;
 
 interface SitemapProductRecord {
   slug: string;
@@ -34,8 +34,8 @@ async function getSitemapProducts(): Promise<SitemapProductRecord[]> {
     bySlug.set(cleanSlug, { slug: cleanSlug, images: validImages });
   };
 
-  // Use strictly active, compliant, >15-stock catalog (with automatic seed fallback inside catalogServer)
-  const liveProducts = await getAuthoritativeCatalog(2500);
+  // Use strictly active, compliant, >15-stock catalog cards (shared 6h cache)
+  const liveProducts = await getAuthoritativeCatalogCards(2500);
   for (const p of liveProducts) {
     if (p.is_active !== false && Array.isArray(p.variants) && p.variants.length > 0) {
       register(p.slug, p.hero_image_url, p.images);

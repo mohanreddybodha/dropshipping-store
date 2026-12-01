@@ -1,7 +1,7 @@
 import { NextRequest, NextResponse } from "next/server";
 import seedData from "@/lib/seedCatalog.json";
 import { Product } from "@/lib/types";
-import { getAuthoritativeCatalog } from "@/lib/catalogServer";
+import { getAuthoritativeCatalogCards } from "@/lib/catalogServer";
 
 export const dynamic = "force-dynamic";
 
@@ -17,7 +17,7 @@ export async function GET(req: NextRequest) {
     const limit = Math.max(1, parseInt(searchParams.get("limit") || "200", 10));
     const paginate = searchParams.get("paginate") === "true";
 
-    let items: Product[] = await getAuthoritativeCatalog(1200);
+    let items: Product[] = await getAuthoritativeCatalogCards(1500);
 
     // 1. Filter Category
     if (category && category !== "all" && category !== "all products") {
@@ -76,7 +76,7 @@ export async function GET(req: NextRequest) {
         },
         {
           headers: {
-            "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+            "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=21600",
           },
         }
       );
@@ -90,7 +90,7 @@ export async function GET(req: NextRequest) {
       },
       {
         headers: {
-          "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+          "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=21600",
         },
       }
     );
@@ -100,7 +100,7 @@ export async function GET(req: NextRequest) {
       {
         status: 200,
         headers: {
-          "Cache-Control": "public, s-maxage=60, stale-while-revalidate=300",
+          "Cache-Control": "public, s-maxage=3600, stale-while-revalidate=21600",
         },
       }
     );

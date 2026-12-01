@@ -35,6 +35,8 @@ if sys.platform == "win32":
 
 load_dotenv()
 
+from sqlalchemy.orm import load_only, selectinload
+
 from src.models.database import (
     Product,
     ProductVariant,
@@ -69,8 +71,8 @@ except ImportError:
 MIN_INGESTION_US_STOCK = 20
 MIN_ACTIVE_US_STOCK = 16  # Strictly > 15 physical US warehouse units
 MAX_DELIVERY_SLA_DAYS = 7
-MIN_NET_PROFIT_USD = 4.00
-MIN_NET_MARGIN_PCT = 20.0
+MIN_NET_PROFIT_USD = 5.00
+MIN_NET_MARGIN_PCT = 25.0
 
 PROHIBITED_WORDS = set(CJClient.PROHIBITED_KEYWORDS)
 THIRD_PARTY_BRANDS = set(CJClient.THIRD_PARTY_BRANDS)
@@ -133,39 +135,46 @@ CONSUMER_CATEGORIES = [
 
 
 def clean_consumer_title(raw_title: str) -> str:
-    """Transform raw supplier title into clean 4-8 word consumer retail title."""
+    """Transform raw supplier title into a complete, non-truncated 4-10 word consumer retail title."""
     if not raw_title:
         return "Everyday Problem Solver"
 
-    # Remove HTML tags
+    # Remove HTML tags and Chinese characters
     text = re.sub(r"<[^>]+>", " ", raw_title)
-    # Remove Chinese characters
     text = re.sub(r"[\u4e00-\u9fff]+", " ", text)
-    # Remove brand prefixes & noise words
+    # Repair accidentally split numeric quantities (e.g. "10 0Pcs" -> "100 Pcs")
+    text = re.sub(r"\b(\d+)\s+0(pcs|pc|pack)\b", r"\g<1>0 \2", text, flags=re.IGNORECASE)
+
+    # Remove brand prefixes & supplier noise phrases
     noise_patterns = [
         r"\bVEVOR\b", r"\bEveryday Gadgets\b", r"\bDomestic Lab\b", r"\bUS Spec\b",
         r"\bUS Standard\b", r"\bUS Plug\b", r"\bHot Sale\b", r"\bWholesale\b",
         r"\bDropshipping\b", r"\bNew Arrival\b", r"\bHigh Quality\b", r"\b20\d\d\b",
         r"\bFactory Direct\b", r"\bAmazon Hot\b", r"\bReady to Ship\b",
+        r"\bBanned From Amazon\b", r"\bAm Not For Sale\b", r"\bNot For Sale\b",
+        r"\bIt Is Forbidden To Sell.*$", r"\bForbidden To Sell.*$",
+        r"\bSpecially Designed For\b", r"\bAdaptable To The Whole Scene\b", r"\bIt Is\b",
         r"\bWith Net\b", r"\bAccessory\b", r"\bPart\b", r"\b01az\b", r"\b9901az\b",
         r"\bNon-woven\b", r"\bNon Woven\b", r"\bWithout Bracket\b",
         r"\bCan Sterilize Effectively.*?\b", r"\bFor Those Who Are Easily Awakened.*?\b",
-        r"\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{6,}\b",  # serial codes / SKUs with digits
+        r"\b(?=[A-Za-z0-9]*\d)[A-Za-z0-9]{7,}\b",  # serial codes / SKUs with digits
     ]
     for pat in noise_patterns:
         text = re.sub(pat, " ", text, flags=re.IGNORECASE)
 
-    # Replace punctuation and special characters with spaces
+    # Replace punctuation and special characters with spaces (preserve decimal measurements like 9.7, 3.2oz)
     text = re.sub(r"[,;:\-_/|()\[\]{}+*#~&\"']+", " ", text)
-    
-    # Filter duplicate consecutive words and noise
-    words = []
+
+    words: List[str] = []
     prev = ""
     for w in text.split():
-        clean_w = w.strip()
-        if not clean_w or len(clean_w) < 2:
+        clean_w = w.strip(".")
+        if not clean_w:
             continue
-        if clean_w.isdigit() and len(clean_w) > 3:
+        # Keep meaningful single digits (e.g. "2 Tier", "4 Pack"), drop stray 1-letter noise
+        if len(clean_w) < 2 and not clean_w.isdigit():
+            continue
+        if clean_w.isdigit() and len(clean_w) > 4:
             continue
         if clean_w.lower() != prev.lower():
             words.append(clean_w)
@@ -174,17 +183,33 @@ def clean_consumer_title(raw_title: str) -> str:
     if not words:
         return "Modern Home & Office Utility"
 
-    # Keep 4 to 8 words max
-    selected_words = words[:7]
-    title = " ".join(selected_words)
-    title = title.title()
-    # Normalize common abbreviations
+    # Allow up to 10 words so complete noun phrases aren't chopped mid-sentence
+    selected_words = words[:10]
+    dangling_leading = {"with", "for", "of", "in", "on", "to", "by", "and", "or"}
+    while len(selected_words) > 3 and selected_words[0].lower() in dangling_leading:
+        selected_words.pop(0)
+    # Trim dangling trailing connectors/prepositions/modifiers if we truncated or supplier ended mid-phrase
+    dangling_endings = {
+        "with", "for", "of", "in", "on", "to", "by", "and", "or", "the", "a", "an",
+        "anti", "specially", "designed", "without", "compatible", "fit", "fits", "ultra",
+        "multi", "super", "all", "is", "it",
+    }
+    while len(selected_words) > 3 and selected_words[-1].lower() in dangling_endings:
+        selected_words.pop()
+
+    title = " ".join(selected_words).title()
+    # Normalize common abbreviations and units
     title = re.sub(r"\bLcd\b", "LCD", title)
     title = re.sub(r"\bLed\b", "LED", title)
     title = re.sub(r"\bUsb\b", "USB", title)
     title = re.sub(r"\bUs\b", "US", title)
     title = re.sub(r"\bRgb\b", "RGB", title)
     title = re.sub(r"\bEdc\b", "EDC", title)
+    title = re.sub(r"\bHud\b", "HUD", title)
+    title = re.sub(r"\bUv\b", "UV", title)
+    title = re.sub(r"\bTv\b", "TV", title)
+    title = re.sub(r"\bBbq\b", "BBQ", title)
+    title = re.sub(r"\bHd\b", "HD", title)
     return title.strip()
 
 
@@ -800,10 +825,16 @@ def run_discover(limit: int = 10) -> int:
     return run_bulk_seed(target=limit)
 
 
-def variant_passes_financial_gate(variant: ProductVariant, product: Optional[Product] = None) -> bool:
-    """Verify PayPal + RTO strict net profit (>= $4.00), net margin (>= 20%), and single-unit anomaly bounds."""
-    retail = float(variant.retail_price or 0.0)
-    cogs = float(variant.wholesale_cost or 0.0) + float(variant.shipping_cost or 0.0)
+def _variant_passes_financial_values(
+    retail: float,
+    wholesale: float,
+    shipping: float,
+    min_product_cogs: float,
+    amazon_benchmark: Optional[float],
+    display_name: str,
+) -> bool:
+    """Shared PayPal + RTO + Amazon anomaly gate used by both offline rules and decoupled stock sync."""
+    cogs = wholesale + shipping
     if retail <= 0:
         return False
     paypal_fee = round(0.0349 * retail + 0.49, 2)
@@ -813,22 +844,40 @@ def variant_passes_financial_gate(variant: ProductVariant, product: Optional[Pro
     if net_profit < MIN_NET_PROFIT_USD or net_margin < MIN_NET_MARGIN_PCT:
         return False
 
-    # Enforce stored Amazon single-unit anomaly ceiling when configured in product.seo_meta_json
-    if product and isinstance(product.seo_meta_json, dict):
-        amz = product.seo_meta_json.get("amazon_benchmark")
-        min_w = min((float(v.wholesale_cost or cogs) for v in product.variants), default=cogs)
-        if amz and float(amz) > 0:
-            amz_val = float(amz)
-            # Single-unit / non-set variant must never exceed Amazon + $5.00
-            is_single_tier = (float(variant.wholesale_cost or 0.0) <= min_w * 1.35)
-            dname = str(getattr(variant, "display_name", None) or getattr(variant, "variant_name", None) or variant.sku or "").lower()
-            is_explicit_bundle = any(tok in dname for tok in ("pack", "set", "pcs", "pc", "cans", "knife"))
-            if is_single_tier and retail > amz_val + 5.00:
-                return False
-            # Single-unit pricing anomaly guard (e.g. supplier 10-pack wholesale mislabeled as single variant)
-            if not is_explicit_bundle and retail > max(amz_val * 3.0, 59.99):
-                return False
+    if amazon_benchmark and amazon_benchmark > 0:
+        is_single_tier = wholesale <= min_product_cogs * 1.35
+        dname = display_name.lower()
+        is_explicit_bundle = any(tok in dname for tok in ("pack", "set", "pcs", "pc", "cans", "knife"))
+        if is_single_tier and retail > amazon_benchmark + 5.00:
+            return False
+        if not is_explicit_bundle and retail > max(amazon_benchmark * 3.0, 59.99):
+            return False
     return True
+
+
+def variant_passes_financial_gate(variant: ProductVariant, product: Optional[Product] = None) -> bool:
+    """Verify PayPal + RTO strict net profit (>= $5.00), net margin (>= 25%), and single-unit anomaly bounds."""
+    retail = float(variant.retail_price or 0.0)
+    wholesale = float(variant.wholesale_cost or 0.0)
+    shipping = float(variant.shipping_cost or 0.0)
+    cogs = wholesale + shipping
+    min_w = cogs
+    amz_val: Optional[float] = None
+    if product and isinstance(product.seo_meta_json, dict):
+        raw_amz = product.seo_meta_json.get("amazon_benchmark")
+        if raw_amz and float(raw_amz) > 0:
+            amz_val = float(raw_amz)
+        min_w = min((float(v.wholesale_cost or cogs) for v in product.variants), default=cogs)
+
+    dname = str(getattr(variant, "display_name", None) or getattr(variant, "variant_name", None) or variant.sku or "")
+    return _variant_passes_financial_values(
+        retail=retail,
+        wholesale=wholesale,
+        shipping=shipping,
+        min_product_cogs=min_w,
+        amazon_benchmark=amz_val,
+        display_name=dname,
+    )
 
 
 def trigger_storefront_revalidation() -> None:
@@ -851,13 +900,35 @@ def trigger_storefront_revalidation() -> None:
         logger.warning("Storefront revalidation warning: %s", rev_err)
 
 
-def enforce_catalog_rules(session) -> Dict[str, int]:
+def _load_products_for_audit(session) -> List[Product]:
+    """Eagerly load products and variants in 2 lean queries without heavy HTML/image blobs."""
+    return (
+        session.query(Product)
+        .options(
+            selectinload(Product.variants),
+            load_only(
+                Product.id,
+                Product.pid,
+                Product.title,
+                Product.category,
+                Product.hero_image_url,
+                Product.features_json,
+                Product.specs_json,
+                Product.seo_meta_json,
+                Product.is_active,
+            ),
+        )
+        .all()
+    )
+
+
+def enforce_catalog_rules(session, prefetched_products: Optional[List[Product]] = None) -> Dict[str, int]:
     """Audit and enforce category, third-party brand, stock (> 15), and margin gates across DB products."""
     deactivated_products = 0
     disabled_variants = 0
     checked_products = 0
 
-    all_products = session.query(Product).all()
+    all_products = prefetched_products if prefetched_products is not None else _load_products_for_audit(session)
     for product in all_products:
         checked_products += 1
         if not product.is_active:
@@ -900,15 +971,78 @@ def enforce_catalog_rules(session) -> Dict[str, int]:
     }
 
 
-def run_stock_sync(enforce_rules: bool = True) -> int:
-    """Audit live CJ US warehouse stock (> 15 units) and enforce all pipeline rules."""
-    engine = init_db()
-    session = get_session(engine)
+def run_stock_sync(
+    enforce_rules: bool = True,
+    skip_revalidate: bool = False,
+    sync_prices: bool = True,
+    price_sync_all: bool = False,
+) -> int:
+    """Audit live CJ US warehouse stock (> 15 units), rotating wholesale/shipping costs, and pipeline rules.
+
+    Decouples DB reads/writes from the CJ API polling loop so PostgreSQL never holds
+    an idle-in-transaction connection or compute instance open while waiting on HTTP.
+    Rotates across 25% of active products per 6-hour run for wholesale & freight cost updates
+    (100% full cost refresh every 24h while keeping GitHub Actions runtime well within free limits).
+    """
+    engine = get_engine()
+    if str(engine.url).startswith("sqlite"):
+        init_db(engine)
     client = CJClient()
 
     items_processed = 0
     items_updated = 0
+    prices_checked = 0
+    prices_updated = 0
     errors = []
+
+    # 1. Short read phase: snapshot active products & variants, then release DB connection immediately
+    active_snapshots: List[Dict[str, Any]] = []
+    read_session = get_session(engine)
+    try:
+        all_products = _load_products_for_audit(read_session)
+        for p in all_products:
+            if not p.is_active:
+                continue
+            min_w = min(
+                (float(v.wholesale_cost or 0.0) for v in p.variants),
+                default=0.0,
+            )
+            meta = p.seo_meta_json if isinstance(p.seo_meta_json, dict) else {}
+            amz = meta.get("amazon_benchmark")
+            pricing_tier = str(meta.get("pricing_tier") or "standard").lower()
+            active_snapshots.append({
+                "id": p.id,
+                "pid": p.pid,
+                "title": p.title or "",
+                "min_w": min_w,
+                "amz": float(amz) if amz else None,
+                "pricing_tier": pricing_tier if pricing_tier in ("standard", "hero") else "standard",
+                "variants": [
+                    {
+                        "id": v.id,
+                        "vid": v.vid,
+                        "sku": v.sku,
+                        "display_name": getattr(v, "display_name", None) or getattr(v, "variant_name", None) or v.sku or "",
+                        "wholesale_cost": float(v.wholesale_cost or 0.0),
+                        "shipping_cost": float(v.shipping_cost or 0.0),
+                        "retail_price": float(v.retail_price or 0.0),
+                        "bundle_2_price": float(v.bundle_2_price or 0.0),
+                        "bundle_3_price": float(v.bundle_3_price or 0.0),
+                        "carrier_name": v.carrier_name or "USPS",
+                        "delivery_sla": v.delivery_sla or "3-5 Days",
+                        "old_stock": int(v.us_warehouse_stock or 0),
+                        "old_available": bool(v.is_available),
+                    }
+                    for v in p.variants
+                ],
+            })
+    finally:
+        read_session.close()
+
+    # 2. HTTP-only CJ API audit phase (0 open DB connections)
+    variant_updates: Dict[int, Dict[str, Any]] = {}
+    deactivated_product_ids: Set[int] = set()
+    rotation_slot = int(time.time() // 21600) % 4  # 4 x 6h slots = full wholesale/freight refresh every 24h
 
     try:
         cj_authed = False
@@ -921,42 +1055,180 @@ def run_stock_sync(enforce_rules: bool = True) -> int:
             logger.error("CJ authentication failed; aborting live CJ stock mutation (fail-safe).")
             errors.append({"general_error": "CJ API authentication failed; skipped live stock mutations."})
         else:
-            active_products = session.query(Product).filter(Product.is_active == True).all()
-            logger.info("Auditing live CJ US stock for %d active products in database.", len(active_products))
+            logger.info(
+                "Auditing live CJ US stock for %d active products (price/freight slot=%d/4, sync_all=%s).",
+                len(active_snapshots), rotation_slot + 1, price_sync_all,
+            )
 
-            for product in active_products:
+            for prod_snap in active_snapshots:
                 items_processed += 1
                 avail_count = 0
-                for variant in product.variants:
+                in_price_slot = sync_prices and (price_sync_all or (sum(ord(c) for c in str(prod_snap["pid"])) % 4 == rotation_slot))
+
+                live_wholesale_by_vid: Dict[str, float] = {}
+                if in_price_slot:
                     try:
-                        live_stock = client.get_verified_us_stock(variant.vid)
-                        variant.us_warehouse_stock = live_stock
-                        is_ok = (live_stock >= MIN_ACTIVE_US_STOCK) and variant_passes_financial_gate(variant, product)
-                        variant.is_available = is_ok
+                        details = client.get_product_details(str(prod_snap["pid"]))
+                        for dv in (details.get("variants") or []):
+                            dvid = str(dv.get("vid") or "")
+                            dprice = float(dv.get("variantSellPrice") or 0.0)
+                            if dvid and dprice > 0:
+                                live_wholesale_by_vid[dvid] = dprice
+                        prices_checked += 1
+                    except Exception as p_err:
+                        errors.append({"pid": prod_snap["pid"], "error": f"price_query: {p_err}"})
+
+                # Recompute min_w if wholesale prices were refreshed for this product
+                effective_min_w = prod_snap["min_w"]
+                if live_wholesale_by_vid:
+                    refreshed_ws = [
+                        live_wholesale_by_vid.get(vs["vid"], vs["wholesale_cost"])
+                        for vs in prod_snap["variants"]
+                    ]
+                    if refreshed_ws:
+                        effective_min_w = min(refreshed_ws)
+
+                for v_snap in prod_snap["variants"]:
+                    try:
+                        live_stock = client.get_verified_us_stock(v_snap["vid"])
+                        wholesale = v_snap["wholesale_cost"]
+                        shipping = v_snap["shipping_cost"]
+                        retail = v_snap["retail_price"]
+                        bundle_2 = v_snap["bundle_2_price"]
+                        bundle_3 = v_snap["bundle_3_price"]
+                        carrier = v_snap["carrier_name"]
+                        sla = v_snap["delivery_sla"]
+                        sla_ok = True
+                        price_changed = False
+
+                        if in_price_slot:
+                            new_w = live_wholesale_by_vid.get(v_snap["vid"], wholesale)
+                            new_s = shipping
+                            try:
+                                cand_carrier, cand_freight, cand_aging, max_days = client.get_cheapest_domestic_shipping(v_snap["vid"])
+                                if cand_carrier:
+                                    if max_days > MAX_DELIVERY_SLA_DAYS:
+                                        sla_ok = False
+                                    else:
+                                        new_s = round(float(cand_freight or 0.0), 2)
+                                        carrier = cand_carrier
+                                        sla = f"{cand_aging} Days" if "day" not in str(cand_aging).lower() else str(cand_aging)
+                            except Exception as ship_err:
+                                errors.append({"vid": v_snap["vid"], "error": f"freight: {ship_err}"})
+
+                            cogs_shifted = abs(new_w - wholesale) >= 0.05 or abs(new_s - shipping) >= 0.05
+                            wholesale = new_w
+                            shipping = new_s
+
+                            # Reprice if supplier COGS shifted OR variant no longer passes strict net margin floor
+                            needs_reprice = cogs_shifted or not _variant_passes_financial_values(
+                                retail=retail,
+                                wholesale=wholesale,
+                                shipping=shipping,
+                                min_product_cogs=effective_min_w,
+                                amazon_benchmark=prod_snap["amz"],
+                                display_name=str(v_snap["display_name"]),
+                            )
+                            if needs_reprice:
+                                calc = calculate_pricing(
+                                    wholesale_cost=wholesale,
+                                    shipping_cost=shipping,
+                                    amazon_price=prod_snap["amz"],
+                                    pricing_tier=prod_snap["pricing_tier"],
+                                )
+                                if calc["is_viable"]:
+                                    retail = calc["retail_price_1x"]
+                                    bundle_2 = calc["bundle_2_price"]
+                                    bundle_3 = calc["bundle_3_price"]
+                                else:
+                                    sla_ok = False
+                                price_changed = True
+                                prices_updated += 1
+
+                        finance_ok = _variant_passes_financial_values(
+                            retail=retail,
+                            wholesale=wholesale,
+                            shipping=shipping,
+                            min_product_cogs=effective_min_w,
+                            amazon_benchmark=prod_snap["amz"],
+                            display_name=str(v_snap["display_name"]),
+                        )
+
+                        is_ok = (live_stock >= MIN_ACTIVE_US_STOCK) and finance_ok and sla_ok
+                        if (
+                            live_stock != v_snap["old_stock"]
+                            or is_ok != v_snap["old_available"]
+                            or price_changed
+                            or wholesale != v_snap["wholesale_cost"]
+                            or shipping != v_snap["shipping_cost"]
+                            or carrier != v_snap["carrier_name"]
+                            or sla != v_snap["delivery_sla"]
+                        ):
+                            variant_updates[v_snap["id"]] = {
+                                "stock": live_stock,
+                                "is_available": is_ok,
+                                "wholesale_cost": wholesale,
+                                "shipping_cost": shipping,
+                                "retail_price": retail,
+                                "bundle_2_price": bundle_2,
+                                "bundle_3_price": bundle_3,
+                                "carrier_name": carrier,
+                                "delivery_sla": sla,
+                            }
                         if is_ok:
                             avail_count += 1
                         items_updated += 1
                     except Exception as var_err:
-                        errors.append({"vid": variant.vid, "error": str(var_err)})
-                        if variant.is_available:
+                        errors.append({"vid": v_snap["vid"], "error": str(var_err)})
+                        if v_snap["old_available"]:
                             avail_count += 1
 
-                if avail_count == 0 and product.variants:
-                    product.is_active = False
-                    logger.warning("Product ID %s ('%s') deactivated: 0 variants with US stock > 15.", product.id, (product.title or "")[:40])
+                if avail_count == 0 and prod_snap["variants"]:
+                    deactivated_product_ids.add(prod_snap["id"])
+                    logger.warning("Product ID %s ('%s') deactivated: 0 variants with US stock > 15.", prod_snap["id"], prod_snap["title"][:40])
+    except Exception as exc:
+        logger.error("Stock sync HTTP phase error: %s", exc)
+        errors.append({"general_error": str(exc)})
+    finally:
+        client.close()
 
-            # Single batch commit for all audited products (eliminates 200 individual round-trip commits over SSL)
-            session.commit()
-            logger.info("Successfully committed stock updates for %d products in a single transaction.", items_processed)
+    # 3. Short atomic write + rule enforcement phase (< 1s DB connection)
+    write_session = get_session(engine)
+    try:
+        all_products = _load_products_for_audit(write_session)
+        for prod in all_products:
+            if prod.id in deactivated_product_ids and prod.is_active:
+                prod.is_active = False
+            for var in prod.variants:
+                upd = variant_updates.get(var.id)
+                if upd:
+                    var.us_warehouse_stock = upd["stock"]
+                    var.is_available = upd["is_available"]
+                    var.wholesale_cost = upd["wholesale_cost"]
+                    var.shipping_cost = upd["shipping_cost"]
+                    var.retail_price = upd["retail_price"]
+                    var.bundle_2_price = upd["bundle_2_price"]
+                    var.bundle_3_price = upd["bundle_3_price"]
+                    var.carrier_name = upd["carrier_name"]
+                    var.delivery_sla = upd["delivery_sla"]
 
         if enforce_rules:
-            rule_summary = enforce_catalog_rules(session)
+            rule_summary = enforce_catalog_rules(write_session, prefetched_products=all_products)
             logger.info("Rule enforcement summary: %s", rule_summary)
+        else:
+            write_session.commit()
+
+        logger.info(
+            "Committed %d variant updates (%d price/freight refreshes across %d products) in a single transaction.",
+            len(variant_updates),
+            prices_updated,
+            prices_checked,
+        )
     except Exception as exc:
-        logger.error("Stock sync error: %s", exc)
+        logger.error("Stock sync DB commit error: %s", exc)
         errors.append({"general_error": str(exc)})
         try:
-            session.rollback()
+            write_session.rollback()
         except Exception:
             pass
     finally:
@@ -967,19 +1239,19 @@ def run_stock_sync(enforce_rules: bool = True) -> int:
                 items_updated=items_updated,
                 errors_json=errors if errors else None,
             )
-            session.add(audit)
-            session.commit()
+            write_session.add(audit)
+            write_session.commit()
         except Exception as audit_err:
             logger.error("Failed to commit stock sync audit log: %s", audit_err)
             try:
-                session.rollback()
+                write_session.rollback()
             except Exception:
                 pass
         finally:
-            session.close()
-            client.close()
+            write_session.close()
 
-    trigger_storefront_revalidation()
+    if not skip_revalidate:
+        trigger_storefront_revalidation()
     return items_updated
 
 
@@ -991,6 +1263,9 @@ def main() -> None:
     parser.add_argument("--target", type=int, default=205, help="Target number of active products in database (default: 205)")
     parser.add_argument("--sync-stock", action="store_true", help="Audit live US warehouse stock (> 15) and rules for active products")
     parser.add_argument("--enforce-rules", action="store_true", help="Enforce category, 3P brand, stock (> 15), and margin gates in DB")
+    parser.add_argument("--skip-revalidate", action="store_true", help="Skip storefront revalidation HTTP call (e.g. when caller handles it)")
+    parser.add_argument("--no-price-sync", action="store_true", help="Disable rotating 25% CJ wholesale & freight sync during --sync-stock")
+    parser.add_argument("--all-prices", action="store_true", help="Force wholesale & freight sync on 100% of active products during --sync-stock")
     parser.add_argument("--limit", type=int, default=10, help="Maximum products to discover (default: 10)")
     args = parser.parse_args()
 
@@ -1002,14 +1277,22 @@ def main() -> None:
     elif args.discover:
         run_discover(limit=args.limit)
     elif args.sync_stock:
-        run_stock_sync(enforce_rules=True)
+        run_stock_sync(
+            enforce_rules=True,
+            skip_revalidate=args.skip_revalidate,
+            sync_prices=not args.no_price_sync,
+            price_sync_all=args.all_prices,
+        )
     elif args.enforce_rules:
-        engine = init_db()
+        engine = get_engine()
+        if str(engine.url).startswith("sqlite"):
+            init_db(engine)
         session = get_session(engine)
         summary = enforce_catalog_rules(session)
         logger.info("Offline rule audit completed: %s", summary)
         session.close()
-        trigger_storefront_revalidation()
+        if not args.skip_revalidate:
+            trigger_storefront_revalidation()
     elif not args.reset_db:
         parser.print_help()
 

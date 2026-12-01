@@ -1,6 +1,6 @@
 import React from "react";
 import type { Metadata } from "next";
-import { getAuthoritativeCatalog } from "../lib/catalogServer";
+import { getAuthoritativeCatalogCards } from "../lib/catalogServer";
 import { Product } from "../lib/types";
 import { CatalogExplorer } from "../components/catalog";
 import {
@@ -9,7 +9,7 @@ import {
   buildCatalogItemListJsonLd,
 } from "../lib/seo";
 
-export const revalidate = 60;
+export const revalidate = 21600;
 
 export const metadata: Metadata = {
   title: "Vastire | Problem-Solving Home & Everyday Essentials",
@@ -43,7 +43,7 @@ export const metadata: Metadata = {
 };
 
 export default async function HomePage() {
-  const allProducts: Product[] = await getAuthoritativeCatalog(200);
+  const allProducts: Product[] = await getAuthoritativeCatalogCards(2000);
 
   const itemListSchema = buildCatalogItemListJsonLd(
     allProducts,

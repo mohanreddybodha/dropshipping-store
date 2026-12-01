@@ -8,7 +8,7 @@ import {
   queryVariantUsStockByVid,
 } from "@/lib/cjClient";
 import { verifyAdminAuth } from "@/lib/adminAuth";
-import { clearCatalogCache, getAuthoritativeCatalog } from "@/lib/catalogServer";
+import { clearCatalogCache, getAuthoritativeCatalogCards } from "@/lib/catalogServer";
 import { clearPricingCache } from "@/lib/pricing";
 import { SITE_URL } from "@/lib/seo";
 
@@ -157,12 +157,6 @@ async function handleSync(req: NextRequest) {
         });
       } else {
         stockStatus = "OK";
-        try {
-          await sql`ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS stock_synced_at TIMESTAMPTZ`;
-        } catch {
-          // Ignore if column already handled or insufficient DDL privilege
-        }
-
         let variantBatch: any[] = [];
         try {
           variantBatch = (await sql`
@@ -175,6 +169,11 @@ async function handleSync(req: NextRequest) {
             LIMIT 25;
           `) as any[];
         } catch {
+          try {
+            await sql`ALTER TABLE product_variants ADD COLUMN IF NOT EXISTS stock_synced_at TIMESTAMPTZ`;
+          } catch {
+            // Ignore if column already handled or insufficient DDL privilege
+          }
           variantBatch = (await sql`
             SELECT v.id, v.vid, v.product_id, v.us_warehouse_stock, v.is_available,
                    v.wholesale_cost, v.shipping_cost, v.retail_price
@@ -208,7 +207,7 @@ async function handleSync(req: NextRequest) {
           const rto = 0.08 * retail;
           const netProfit = retail - (cogs + fee + rto);
           const netMargin = retail > 0 ? (netProfit / retail) * 100 : 0;
-          const nextAvail = liveStock >= MIN_ACTIVE_US_STOCK && netProfit >= 4.0 && netMargin >= 20.0;
+          const nextAvail = liveStock >= MIN_ACTIVE_US_STOCK && netProfit >= 5.0 && netMargin >= 25.0;
 
           if (!nextAvail && vRow.is_available !== false) {
             stockDeactivatedVariants++;
@@ -234,76 +233,97 @@ async function handleSync(req: NextRequest) {
       }
     }
 
-    // 4. Deterministic DB Compliance Enforcement (No OOS / <=15 / Prohibited / <$4 Profit Shown)
+    // 4. Deterministic DB Compliance Enforcement (skip redundant scan in fast revalidate mode)
     let ruleDeactivatedProducts = 0;
     let ruleDisabledVariants = 0;
 
-    const dbProducts = (await sql`
-      SELECT id, title, category, is_active, hero_image_url, specs_json, features_json
-      FROM products
-      WHERE is_active = TRUE;
-    `) as any[];
+    if (!revalidateOnly) {
+      const dbProducts = (await sql`
+        SELECT
+          id,
+          title,
+          category,
+          (hero_image_url IS NULL OR hero_image_url = '') AS missing_hero,
+          (features_json IS NULL OR features_json::text IN ('null', '[]', '')) AS missing_features
+        FROM products
+        WHERE is_active = TRUE;
+      `) as any[];
 
-    for (const p of dbProducts) {
-      const titleStr = `${p.title || ""} ${p.category || ""}`;
-      const prohibited = PROHIBITED_TITLE_REGEX.test(titleStr);
-      const missingContent = !p.features_json || !p.hero_image_url;
-
-      if (prohibited || missingContent) {
-        await sql`UPDATE products SET is_active = FALSE, updated_at = NOW() WHERE id = ${p.id}`;
-        await sql`UPDATE product_variants SET is_available = FALSE WHERE product_id = ${p.id}`;
-        ruleDeactivatedProducts++;
-        continue;
+      const invalidIds: number[] = [];
+      for (const p of dbProducts) {
+        const titleStr = `${p.title || ""} ${p.category || ""}`;
+        if (PROHIBITED_TITLE_REGEX.test(titleStr) || p.missing_features || p.missing_hero) {
+          invalidIds.push(Number(p.id));
+        }
       }
 
-      if (!p.specs_json) {
-        const defaultSpecs = {
-          Origin: "Domestic US Warehouse",
-          SLA: "Tracked Domestic 3-7 Days",
-          Condition: "Brand New Factory Sealed",
-          Support: "7-Day Defect & Transit Damage Replacement",
-        };
-        await sql`UPDATE products SET specs_json = ${JSON.stringify(defaultSpecs)} WHERE id = ${p.id}`;
+      if (invalidIds.length > 0) {
+        await sql`UPDATE products SET is_active = FALSE, updated_at = NOW() WHERE id = ANY(${invalidIds})`;
+        await sql`UPDATE product_variants SET is_available = FALSE WHERE product_id = ANY(${invalidIds})`;
+        ruleDeactivatedProducts += invalidIds.length;
       }
+
+      const defaultSpecs = JSON.stringify({
+        Origin: "Domestic US Warehouse",
+        SLA: "Tracked Domestic 3-7 Days",
+        Condition: "Brand New Factory Sealed",
+        Support: "7-Day Defect & Transit Damage Replacement",
+      });
+      await sql`
+        UPDATE products
+        SET specs_json = ${defaultSpecs}::jsonb
+        WHERE is_active = TRUE AND specs_json IS NULL;
+      `;
+
+      // Ensure any variant with <=15 stock or failing strict net margin (>= $5.00 profit & >= 25% net) is disabled
+      const disabledLow = (await sql`
+        UPDATE product_variants
+        SET is_available = FALSE
+        WHERE is_available = TRUE
+          AND (
+            COALESCE(us_warehouse_stock, 0) < ${MIN_ACTIVE_US_STOCK}
+            OR retail_price <= 0
+            OR (retail_price - (wholesale_cost + shipping_cost + (0.0349 * retail_price + 0.49) + (0.08 * retail_price))) < 5.00
+            OR ((retail_price - (wholesale_cost + shipping_cost + (0.0349 * retail_price + 0.49) + (0.08 * retail_price))) / retail_price) < 0.25
+          )
+        RETURNING id;
+      `) as any[];
+      ruleDisabledVariants = Array.isArray(disabledLow) ? disabledLow.length : 0;
+
+      // Deactivate parent products with zero remaining available variants
+      const deactivatedZeroStock = (await sql`
+        UPDATE products p
+        SET is_active = FALSE, updated_at = NOW()
+        WHERE p.is_active = TRUE
+          AND NOT EXISTS (
+            SELECT 1 FROM product_variants v
+            WHERE v.product_id = p.id
+              AND v.is_available = TRUE
+              AND COALESCE(v.us_warehouse_stock, 0) >= ${MIN_ACTIVE_US_STOCK}
+          )
+        RETURNING p.id;
+      `) as any[];
+      ruleDeactivatedProducts += Array.isArray(deactivatedZeroStock) ? deactivatedZeroStock.length : 0;
     }
 
-    // Ensure any variant with <=15 stock or failing strict net margin is disabled
-    const disabledLow = (await sql`
-      UPDATE product_variants
-      SET is_available = FALSE
-      WHERE is_available = TRUE
-        AND (
-          COALESCE(us_warehouse_stock, 0) < ${MIN_ACTIVE_US_STOCK}
-          OR retail_price <= 0
-          OR (retail_price - (wholesale_cost + shipping_cost + (0.0349 * retail_price + 0.49) + (0.08 * retail_price))) < 4.00
-          OR ((retail_price - (wholesale_cost + shipping_cost + (0.0349 * retail_price + 0.49) + (0.08 * retail_price))) / retail_price) < 0.20
-        )
-      RETURNING id;
-    `) as any[];
-    ruleDisabledVariants = Array.isArray(disabledLow) ? disabledLow.length : 0;
-
-    // Deactivate parent products with zero remaining available variants
-    const deactivatedZeroStock = (await sql`
-      UPDATE products p
-      SET is_active = FALSE, updated_at = NOW()
-      WHERE p.is_active = TRUE
-        AND NOT EXISTS (
-          SELECT 1 FROM product_variants v
-          WHERE v.product_id = p.id
-            AND v.is_available = TRUE
-            AND COALESCE(v.us_warehouse_stock, 0) >= ${MIN_ACTIVE_US_STOCK}
-        )
-      RETURNING p.id;
-    `) as any[];
-    ruleDeactivatedProducts += Array.isArray(deactivatedZeroStock) ? deactivatedZeroStock.length : 0;
-
-    // 5. Invalidate Server Caches & Revalidate Storefront, Sitemap, and Google Merchant XML Feed
-    clearCatalogCache();
+    // 5. Invalidate Server & Distributed Caches and Revalidate Storefront, Sitemap, and Feeds
+    await clearCatalogCache();
     clearPricingCache();
+    const pathsToRevalidate = [
+      "/",
+      "/sitemap.xml",
+      "/merchant-feed.xml",
+      "/google-merchant.xml",
+      "/catalog.xml",
+      "/feed.xml",
+      "/feed.rss",
+      "/rss.xml",
+      "/pinterest.rss",
+    ];
     try {
-      revalidatePath("/");
-      revalidatePath("/sitemap.xml");
-      revalidatePath("/merchant-feed.xml");
+      for (const path of pathsToRevalidate) {
+        revalidatePath(path);
+      }
       revalidatePath("/collections/[slug]", "page");
       revalidatePath("/products/[slug]", "page");
     } catch {
@@ -315,7 +335,7 @@ async function handleSync(req: NextRequest) {
     const indexNowKey = (process.env.INDEXNOW_KEY || "").trim();
     if (indexNowKey && (ruleDeactivatedProducts > 0 || stockDeactivatedVariants > 0 || revalidateOnly)) {
       try {
-        const activeCatalog = await getAuthoritativeCatalog(2000);
+        const activeCatalog = await getAuthoritativeCatalogCards(2000);
         const urlList = [
           `${SITE_URL}/`,
           ...activeCatalog.slice(0, 150).map((item) => `${SITE_URL}/products/${item.slug}`),

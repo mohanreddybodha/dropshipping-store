@@ -43,7 +43,7 @@ jobs:
           TARGET_COUNTRY_CODE: "US"
         if: ${{ env.DATABASE_URL != '' && env.CJ_API_KEY != '' }}
         run: |
-          python ops_sync.py --sync-stock
+          python ops_sync.py --sync-stock --skip-revalidate
 
       - name: Revalidate Storefront Feed & Sitemap
         env:

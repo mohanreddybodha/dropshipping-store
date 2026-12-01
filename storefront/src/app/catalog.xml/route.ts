@@ -1,11 +1,7 @@
-import { NextRequest } from "next/server";
-import { GET as getCatalogFeed } from "../api/catalog/feed/route";
+import { buildCatalogFeedResponse } from "@/lib/catalogFeed";
 
-export const dynamic = "force-dynamic";
+export const revalidate = 21600;
 
-export async function GET(req: NextRequest) {
-  const url = new URL(req.url);
-  url.searchParams.set("format", "xml");
-  const xmlReq = new NextRequest(url.toString(), req);
-  return getCatalogFeed(xmlReq);
+export async function GET() {
+  return buildCatalogFeedResponse("xml");
 }
